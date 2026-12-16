@@ -194,7 +194,7 @@ async function status() {
   const live = Number(prof.stream_status) > 0;
   const base = prof.stream_url_active || prof.stream_url || null;
   let hlsUrl = null;
-  if (live && base) hlsUrl = /\.m3u8(\?|$)/.test(base) ? base : base + "pl-0.m3u8";
+  if (live && base) hlsUrl = /\.m3u8(\?|$)/.test(base) ? base : base + (/^https?:\/\/(www\.|cdn\.)?dialtribe\.com\//i.test(base) ? "index.m3u8" : "pl-0.m3u8"); // same rule as Prankcast's own player
   return { live, hls: hlsUrl, video: String(prof.stream_bol_video) === "1", bid: prof.broadcast_id || null,
     lastStart: prof.stream_start_date || null, lastEnd: prof.stream_end_date || null, checked: new Date().toISOString() };
 }
