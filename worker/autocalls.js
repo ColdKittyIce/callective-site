@@ -23,6 +23,8 @@ const CHANNEL = "1315742525775941642"; // #the-callective-saturdays-at-7pm-est
 const DAPI = "https://discord.com/api/v10";
 const CHECK_EVERY_MS = 12 * 36e5; // look for a new show every 12 hours
 const PAGES_PER_RUN = 8, SKIP_SEC = 20, LEAD_MS = 15 * 60e3, TAIL_MS = 20 * 60e3, MAX_TRIES = 12;
+// A show that failed because Discord refused or errored (a changed bot token, say) gets another go every 12 hours, up to 10 times.
+const canRetry = v => !!(v && v.none && /^Discord /.test(v.why || "") && (v.fails || 1) < 10 && Date.now() - (v.made || 0) > CHECK_EVERY_MS);
 const DISCORD_EPOCH = 1420070400000;
 const snow = ms => (BigInt(Math.max(0, ms - DISCORD_EPOCH)) << 22n).toString();
 const norm = s => String(s || "").replace(/[‘’]/g, "'").trim();
@@ -80,9 +82,9 @@ export async function autoCallsStep(env, ctx) {
   const state = JSON.parse(await env.DB.get("autocalls") || "{}"); state.shows = state.shows || {};
   let job = state.job;
   if (!job) {
-    if (state.idleSince && Date.now() - state.idleSince < CHECK_EVERY_MS) return; // checked recently: leave Discord alone
+    if (!Object.values(state.shows).some(canRetry) && state.idleSince && Date.now() - state.idleSince < CHECK_EVERY_MS) return; // checked recently: leave Discord alone
     const staticIds = await ctx.staticIds(), floor = Math.max(0, ...[...staticIds].map(Number));
-    const todo = (await ctx.episodes()).filter(e => e.id > floor && !staticIds.has(String(e.id)) && !state.shows[e.id]).sort((a, b) => a.id - b.id)[0];
+    const todo = (await ctx.episodes()).filter(e => e.id > floor && !staticIds.has(String(e.id)) && (!state.shows[e.id] || canRetry(state.shows[e.id]))).sort((a, b) => a.id - b.id)[0];
     if (!todo) { state.idleSince = Date.now(); await env.DB.put("autocalls", JSON.stringify(state)); return; } // nothing new: check again in 12 hours
     const info = await ctx.info(todo.id);
     if (!info.st) { // an uploaded file has no broadcast start, so calls can't be lined up; don't let it block later shows
@@ -114,7 +116,7 @@ export async function autoCallsStep(env, ctx) {
     }
   } catch (e) {
     job.tries++; job.err = String(e && e.message || e);
-    if (job.tries >= MAX_TRIES) { state.shows[job.id] = { none: true, why: job.err, made: Date.now() }; delete state.job; }
+    if (job.tries >= MAX_TRIES) { state.shows[job.id] = { none: true, why: job.err, made: Date.now(), fails: ((state.shows[job.id] || {}).fails || 0) + 1 }; delete state.job; }
   }
   await env.DB.put("autocalls", JSON.stringify(state));
 }
