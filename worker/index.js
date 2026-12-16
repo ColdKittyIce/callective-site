@@ -60,7 +60,7 @@ import { mp4Head } from "./mp4.js";
 import { screen } from "./screen.js";
 import { autoCallsStep, autoCallsGet, autoCallsStatus } from "./autocalls.js";
 export { Hall } from "./hall.js";
-const PROFILE = "thecallective";
+const PROFILE = "thecallective", PROFILE_ID = 2550;
 const PC = "https://prankcast.com";
 const UA = { "user-agent": "CallectiveSite/2.0 (+thecallective site worker)" };
 // One limit everywhere: 10 minutes. Uploads come in as 64 kbps mono (≈4.8 MB for 10 min); 1,000 stored clips tops out near 5 GB, inside R2's free 10 GB.
@@ -92,7 +92,7 @@ async function route(request, env, ctx, url) {
       if ((m = p.match(/^\/c\/([a-z0-9-]+)$/))) return clipPage(env, ctx, m[1], url);
       if (p === "/api/status") return json(await getStatus(ctx), 200, 60);
       if (p === "/api/radio") return cached(request, ctx, 15, () => radio(env, url, ctx));
-      if (p === "/api/latest") return json(await memo(ctx, "latest", 1800, latest), 200, 1800);
+      if (p === "/api/latest") return json(await memo(ctx, "latest2", 1800, () => latest(env)), 200, 1800);
       if ((m = p.match(/^\/api\/episode\/(\d+)$/))) {
         const ep = { ...(await memo(ctx, "ep2" + m[1], 604800, () => episode(m[1]))) };
         if ((await mirrored(env, ctx)).some(x => x.id === +m[1])) ep.mp3 = `/api/show/${m[1]}.mp3`;
@@ -158,12 +158,11 @@ async function memo(ctx, name, ttl, make) {
   ctx.waitUntil(cache.put(key, new Response(JSON.stringify(v), { headers: { "content-type": "application/json", "cache-control": `public, max-age=${ttl}` } })));
   return v;
 }
-async function nextData(path) {
-  const r = await fetch(PC + path, { headers: UA, cf: { cacheTtl: 60 } });
+// Prankcast's JSON feeds. (Its pages stopped carrying a __NEXT_DATA__ block when Prankcast was rebuilt in late 2026.)
+async function pcJson(path) {
+  const r = await fetch(`${PC}/api/private/${path}`, { headers: UA, cf: { cacheTtl: 60 } });
   if (!r.ok) throw new Error(`Prankcast ${r.status}`);
-  const m = (await r.text()).match(/<script id="__NEXT_DATA__"[^>]*>([\s\S]*?)<\/script>/);
-  if (!m) throw new Error("No page data");
-  return JSON.parse(m[1]).props.pageProps;
+  try { return JSON.parse(await r.text()); } catch (e) { throw new Error("Prankcast didn't send JSON"); }
 }
 const parse = x => typeof x === "string" ? JSON.parse(x) : x;
 const first = x => Array.isArray(x) ? x[0] : x;
@@ -176,17 +175,22 @@ function hostOf(title) { const m = String(title).match(/hosted by @?([A-Za-z .\-
 function dateOf(title, start) {
   const m = String(title).match(/(\d{1,2})[\/-](\d{1,2})[\/-](\d{2,4})/);
   if (m) { let y = +m[3]; if (y < 100) y += 2000; return `${y}-${String(m[1]).padStart(2, "0")}-${String(m[2]).padStart(2, "0")}`; }
-  if (start) { const d = new Date(start.replace(" ", "T") + "Z"); d.setUTCHours(d.getUTCHours() - 5); return d.toISOString().slice(0, 10); }
+  if (start) { const d = new Date(utc(start)); d.setUTCHours(d.getUTCHours() - 5); return d.toISOString().slice(0, 10); }
   return null;
 }
-function secs(b) { if (!b || !b.start_date || !b.end_date) return 0; return Math.max(0, (Date.parse(b.end_date.replace(" ", "T") + "Z") - Date.parse(b.start_date.replace(" ", "T") + "Z")) / 1000); }
-function toEpisode(po) { let b = null; try { b = first(parse(po.broadcast_contents_json)); } catch (e) {}
-  return { id: po.post_id, t: renameT((po.post_title || "").trim()), d: dateOf(po.post_title, b && b.start_date), h: hostOf(po.post_title), sec: Math.round(secs(b)), n: (po.post_description || "").slice(0, 200), chat: 0 }; }
+// Prankcast times are UTC, written either "2026-12-06 00:00:28" or "2026-12-13T09:46:30.000Z".
+const utc = s => /Z$/.test(s) ? s : String(s).replace(" ", "T") + "Z";
+function secs(b) { if (!b || !b.start_date || !b.end_date) return 0; return Math.max(0, (Date.parse(utc(b.end_date)) - Date.parse(utc(b.start_date))) / 1000); }
+// A post is either a broadcast (has start and end times) or an uploaded file (only a duration).
+const parts = po => { let b = null, c = null; try { b = first(parse(po.broadcast_contents_json)) || null; } catch (e) {} try { c = first(parse(po.post_contents_json)) || null; } catch (e) {}
+  return { b, c, sec: Math.round(secs(b) || +(c && c.duration) || 0) }; };
+function toEpisode(po) { const { b, sec } = parts(po);
+  return { id: po.post_id, t: renameT((po.post_title || "").trim()), d: dateOf(po.post_title, (b && b.start_date) || po.publish_date), h: hostOf(po.post_title), sec, n: (po.post_description || "").slice(0, 200), chat: 0 }; }
 
 /* ---------- Prankcast routes ---------- */
 // Prankcast's own player plays `${stream_url_active}pl-0.m3u8` (HLS) while a show is live.
 async function status() {
-  const prof = first(parse((await nextData(`/${PROFILE}`)).ssr_data_profile)) || {};
+  const prof = first(await pcJson(`profile/select?id=${PROFILE}&cache=x`)) || {};
   const live = Number(prof.stream_status) > 0;
   const base = prof.stream_url_active || prof.stream_url || null;
   let hlsUrl = null;
@@ -196,16 +200,34 @@ async function status() {
 }
 // Checked at most once a minute per Cloudflare location, however many people have the site open.
 const getStatus = ctx => memo(ctx, "status", 60, status);
-async function latest() {
-  const posts = parse((await nextData(`/${PROFILE}`)).ssr_data_posts) || [];
-  return { posts: (Array.isArray(posts) ? posts : [posts]).filter(p => p && p.post_type === 5).map(toEpisode).filter(e => e.sec > 600) };
+// Broadcasts are type 5. Type 18 is an uploaded file, which is how some shows get posted.
+const isShow = p => p && (p.post_type === 5 || (p.post_type === 18 && /callective/i.test(p.post_title || "")));
+// Same night and about the same length = the same show posted twice: keep the newer post.
+const noTwins = list => list.filter(e => !list.some(o => o.id > e.id && o.d && o.d === e.d && Math.abs(o.sec - e.sec) < 600));
+// New shows are also remembered in KV ("eps"), so they stay in the archive after they leave Prankcast's first page
+// and when Prankcast can't be read.
+async function latest(env) {
+  const saved = env.DB ? JSON.parse(await env.DB.get("eps") || "[]") : [];
+  let fresh;
+  try {
+    const posts = await pcJson(`post/select?option=user_id&id=${PROFILE_ID}&page=1`);
+    if (!Array.isArray(posts) || !posts.length) throw new Error("Prankcast sent no posts");
+    fresh = posts.filter(isShow).map(toEpisode).filter(e => e.sec > 600);
+  } catch (e) {
+    console.log("latest:", e && e.message);
+    if (!saved.length) throw e;
+    return { posts: saved, stale: String(e && e.message || e) };
+  }
+  const ids = new Set(fresh.map(e => e.id));
+  const posts = noTwins(fresh.concat(saved.filter(e => !ids.has(e.id)))).sort((a, b) => b.id - a.id), doc = JSON.stringify(posts);
+  if (env.DB && doc !== JSON.stringify(saved)) await env.DB.put("eps", doc);
+  return { posts };
 }
 async function episode(id) {
-  const po = first(parse((await nextData(`/${PROFILE}/posts/${id}`)).ssr_data_posts));
-  if (!po) throw new Error("Post not found");
-  let mp3 = null; try { mp3 = first(parse(po.post_contents_json)).url || null; } catch (e) {}
-  let b = null; try { b = first(parse(po.broadcast_contents_json)); } catch (e) {}
-  return { id: po.post_id, cid: po.content_id || null, mp3, title: po.post_title, sec: Math.round(secs(b)) || null, st: (b && b.start_date) || null };
+  const po = first(await pcJson(`post/select?option=id&id=${id}`));
+  if (!po || +po.post_id !== +id) throw new Error("Post not found");
+  const { b, c, sec } = parts(po);
+  return { id: po.post_id, cid: po.content_id || null, mp3: (c && c.url) || null, title: po.post_title, sec: sec || null, st: (b && b.start_date) || null };
 }
 function chatRows(rows) {
   return (Array.isArray(rows) ? rows : [])
@@ -260,7 +282,7 @@ function radioAt(list, t) {
 }
 async function allEpisodes(env, ctx) {
   const base = await (await env.ASSETS.fetch(new Request("https://assets.local/data/episodes.json"))).json();
-  let extra = []; try { extra = (await memo(ctx, "latest", 1800, latest)).posts || []; } catch (e) {}
+  let extra = []; try { extra = (await memo(ctx, "latest2", 1800, () => latest(env))).posts || []; } catch (e) {}
   const have = new Set(base.map(e => e.id));
   return base.concat(extra.filter(e => !have.has(e.id))).filter(e => e.sec > 600);
 }
@@ -295,14 +317,19 @@ async function mirrorStep(env) {
   if (!env.CLIPS) return;
   const fakeCtx = { waitUntil() {} };
   const want = newest(await allEpisodes(env, fakeCtx)), wantIds = new Set(want.map(e => e.id)), have = await listCopies(env);
-  for (const c of have) if (!wantIds.has(c.id)) await env.CLIPS.delete(`shows/${c.id}.mp3`); // our own copy only
+  // Our own copies only, and only ones older than the newest 10: if the show list ever comes back short, newer copies stay put.
+  const oldest = Math.min(...wantIds);
+  for (const c of have) if (!wantIds.has(c.id) && c.id < oldest) await env.CLIPS.delete(`shows/${c.id}.mp3`);
   const haveIds = new Set(have.map(c => c.id));
   for (const e of want) {
     if (haveIds.has(e.id)) continue;
-    const info = await episode(e.id); if (!info.mp3) continue;
-    const r = await fetch(info.mp3, { headers: UA });
-    if (!r.ok || !r.body) throw new Error(`copy ${e.id}: ${r.status}`);
-    await env.CLIPS.put(`shows/${e.id}.mp3`, r.body, { httpMetadata: { contentType: "audio/mpeg" }, customMetadata: { sec: String(e.sec || 0), d: e.d || "", h: e.h || "" } });
+    try { // a show that won't copy doesn't hold up the others
+      const info = await episode(e.id); if (!info.mp3) continue;
+      const r = await fetch(info.mp3, { headers: UA }), type = r.headers.get("content-type") || "";
+      if (!r.ok || !r.body || !/^(audio|video)\//.test(type)) throw new Error(`${r.status} ${type}`);
+      // Video shows are MP4 files. They're stored as they are, and the players use just the sound.
+      await env.CLIPS.put(`shows/${e.id}.mp3`, r.body, { httpMetadata: { contentType: type }, customMetadata: { sec: String(e.sec || 0), d: e.d || "", h: e.h || "" } });
+    } catch (err) { console.log(`copy ${e.id}:`, err && err.message); continue; }
     return; // one show per run keeps each run short
   }
 }
@@ -310,7 +337,7 @@ async function showAudio(env, id, request) {
   if (!env.CLIPS) return json({ error: "Storage not set up" }, 500);
   const obj = await env.CLIPS.get(`shows/${id}.mp3`, { range: request.headers });
   if (!obj) return json({ error: "Not found" }, 404);
-  const h = new Headers({ "content-type": "audio/mpeg", "accept-ranges": "bytes", "cache-control": "public, max-age=86400", etag: obj.httpEtag, ...cors() });
+  const h = new Headers({ "content-type": obj.httpMetadata?.contentType || "audio/mpeg", "accept-ranges": "bytes", "cache-control": "public, max-age=86400", etag: obj.httpEtag, ...cors() });
   if (obj.range && request.headers.get("range")) {
     const off = obj.range.offset ?? (obj.size - obj.range.suffix), len = obj.range.length ?? (obj.size - off);
     h.set("content-range", `bytes ${off}-${off + len - 1}/${obj.size}`); h.set("content-length", String(len));
@@ -358,6 +385,7 @@ async function readPiece(env, id, mp3, a, z) {
 }
 async function mp3Layout(env, id, mp3) {
   const b = new Uint8Array(await new Response(await readPiece(env, id, mp3, 0, 65535)).arrayBuffer()); let off = 0;
+  if (b[4] === 0x66 && b[5] === 0x74 && b[6] === 0x79 && b[7] === 0x70) throw new Error("This show is a video file, so it can't be clipped here yet"); // "ftyp" = MP4
   if (b[0] === 0x49 && b[1] === 0x44 && b[2] === 0x33) off = 10 + ((b[6] & 127) << 21 | (b[7] & 127) << 14 | (b[8] & 127) << 7 | (b[9] & 127));
   let kbps = 128;
   for (let i = off; i < b.length - 4; i++) {

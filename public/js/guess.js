@@ -32,7 +32,10 @@ const Guess = (() => {
   }
   function play() {
     if (!cur) return; const a = aud(); a.src = `${C.api}/cut/${cur.c.e.id}?from=${cur.from}&to=${cur.from + SNIP}`;
-    Media.claim(a); a.play().catch(() => toast("Tap ▶ Replay snippet to hear it."));
+    const at = cur;
+    // Shows saved as video can't be cut into snippets: leave that show out and deal another call.
+    a.onerror = () => { if (cur !== at || locked) return; const left = pool.filter(c => c.e.id !== at.c.e.id); if (!left.length) return; pool = left; round--; next(); };
+    Media.claim(a); a.play().catch(() => { if (!a.error) toast("Tap ▶ Replay snippet to hear it."); });
   }
   function pick(name, btn) {
     if (locked) return; locked = true; const ok = name === cur.c.by, c = cur.c;

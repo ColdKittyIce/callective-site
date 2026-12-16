@@ -85,7 +85,10 @@ export async function autoCallsStep(env, ctx) {
     const todo = (await ctx.episodes()).filter(e => e.id > floor && !staticIds.has(String(e.id)) && !state.shows[e.id]).sort((a, b) => a.id - b.id)[0];
     if (!todo) { state.idleSince = Date.now(); await env.DB.put("autocalls", JSON.stringify(state)); return; } // nothing new: check again in 12 hours
     const info = await ctx.info(todo.id);
-    if (!info.st) return;
+    if (!info.st) { // an uploaded file has no broadcast start, so calls can't be lined up; don't let it block later shows
+      state.shows[todo.id] = { none: true, why: "uploaded file, no broadcast start time", made: Date.now() };
+      await env.DB.put("autocalls", JSON.stringify(state)); return;
+    }
     const st = Date.parse(String(info.st).replace(" ", "T") + "Z"), sec = info.sec || todo.sec;
     delete state.idleSince;
     job = state.job = { id: todo.id, st, sec, end: st + sec * 1000, after: snow(st - LEAD_MS), H: [], tries: 0 };
